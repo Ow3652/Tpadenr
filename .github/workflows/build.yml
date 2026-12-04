@@ -1,12 +1,16 @@
 # สร้างแผ่นภาพ Enroute Chart (ENR) จาก PDF แล้วเผยแพร่ขึ้น GitHub Pages
-# ที่มาของ PDF (เลือกเอง):
+# ที่มาของ PDF:
 #  1) ดาวน์โหลดจาก eAIP Thailand อัตโนมัติ — แก้วันที่ใน airac.txt แล้ว push (หรือ Run workflow, source = aip)
 #  2) อัปโหลดเอง — วาง PDF ไฟล์เดียวในโฟลเดอร์ enr/ แล้ว push (หรือ Run workflow, source = upload)
+#  3) ตรวจเองทุกวัน 07:37 น. (00:37 UTC) — ถ้ารอบ AIRAC ถัดไปมีผลแล้ว (วันที่มีผล ≤ วันนี้ UTC) และหน้า ENR 6 ของรอบนั้นเปิดได้
+#     → ดาวน์โหลด สร้าง เผยแพร่ แล้วบันทึกวันที่ใหม่ลง airac.txt (คอมมิตโดย github-actions) · ไม่มีรอบใหม่ = ข้าม ไม่เผยแพร่
 # (ต้องตั้ง Settings → Pages → Source = GitHub Actions ไว้ก่อน)
 name: Build ENR tiles
 on:
   push:
     paths: ["enr/*.pdf", "airac.txt", "fetch_enr.py", "build_enr.py", "static/**", ".github/workflows/build.yml"]
+  schedule:
+    - cron: "37 0 * * *"
   workflow_dispatch:
     inputs:
       source:
@@ -14,11 +18,18 @@ on:
         type: choice
         options: [aip, upload]
         default: aip
+      check:
+        description: "ตรวจรอบ AIRAC ใหม่ตอนนี้ (เหมือนการตรวจรายวัน — ไม่มีรอบใหม่ = ข้าม)"
+        type: boolean
+        default: false
+      base:
+        description: "(ทดสอบ) เริ่มตรวจจากวันที่นี้แทน airac.txt — เว้นว่างไว้"
+        default: ""
       zmax:
         description: "ซูมสูงสุดที่สร้าง (11 = คมพอสำหรับชาร์ตทั้งแผ่น)"
         default: "11"
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 concurrency:
@@ -28,44 +39,59 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      go: ${{ steps.src.outputs.go }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+      - name: เลือกที่มาของ PDF
+        id: src
+        run: |
+          S="${{ inputs.source }}"; GO=1; NEW=""
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.check }}" = "true" ]; then
+            # ตรวจรอบ AIRAC ถัดไป (ทีละ 28 วัน สูงสุด 3 รอบ) ที่มีผลแล้วและหน้า ENR 6 เปิดได้
+            A=$(tr -d ' \r\n' < airac.txt); B="${{ inputs.base }}"; [ -n "$B" ] && A="$B"; T=$(date -u +%F)
+            for k in 1 2 3; do
+              C=$(date -u -d "$A + $((28*k)) days" +%F)
+              [ "$C" \> "$T" ] && break
+              if curl -sSfL -o /dev/null -A "Mozilla/5.0 (TpadHelicopterPlanner ENR check)" "https://aip.caat.or.th/${C}-AIRAC/html/eAIP/VT-ENR-6-en-GB.html"; then NEW=$C; fi
+            done
+            if [ -n "$NEW" ]; then echo "$NEW" > airac.txt; S=aip; echo "รอบใหม่: $NEW (เดิม $A)"; else GO=0; echo "ไม่มีรอบใหม่ (ปัจจุบัน $A, วันนี้ $T) — ข้าม"; fi
+          elif [ -z "$S" ]; then
+            # push: ถ้ามีการเพิ่ม/แก้ PDF ใน enr/ = ใช้ไฟล์ที่อัปโหลด ไม่เช่นนั้น = ดาวน์โหลดจาก eAIP
+            if git diff --diff-filter=AM --name-only HEAD~1 HEAD 2>/dev/null | grep -qE '^enr/.*\.pdf$'; then S=upload; else S=aip; fi
+          fi
+          echo "s=$S" >> "$GITHUB_OUTPUT"; echo "go=$GO" >> "$GITHUB_OUTPUT"; echo "new=$NEW" >> "$GITHUB_OUTPUT"; echo "ที่มา: $S"
       - name: ติดตั้งเครื่องมือ
+        if: steps.src.outputs.go == '1'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q gdal-bin python3-gdal python3-numpy python3-pil python3-pip
           sudo pip3 install --break-system-packages -q pymupdf
-      - name: เลือกที่มาของ PDF
-        id: src
-        run: |
-          S="${{ inputs.source }}"
-          if [ -z "$S" ]; then
-            # push: ถ้ามีการแก้ PDF ใน enr/ = ใช้ไฟล์ที่อัปโหลด ไม่เช่นนั้น = ดาวน์โหลดจาก eAIP
-            if git diff --diff-filter=AM --name-only HEAD~1 HEAD 2>/dev/null | grep -qE '^enr/.*\.pdf$'; then S=upload; else S=aip; fi
-          fi
-          echo "s=$S" >> "$GITHUB_OUTPUT"; echo "ที่มา: $S"
       - name: ดาวน์โหลดจาก eAIP Thailand (ENR 6)
         id: aip
-        if: steps.src.outputs.s == 'aip'
+        if: steps.src.outputs.go == '1' && steps.src.outputs.s == 'aip'
         run: python3 fetch_enr.py --out work/enr.pdf
       - name: ใช้ไฟล์ที่อัปโหลด (ต้องมีไฟล์เดียวในโฟลเดอร์ enr/)
         id: up
-        if: steps.src.outputs.s == 'upload'
+        if: steps.src.outputs.go == '1' && steps.src.outputs.s == 'upload'
         run: |
           n=$(ls enr/*.pdf 2>/dev/null | wc -l)
           if [ "$n" -ne 1 ]; then echo "::error::โฟลเดอร์ enr/ ต้องมี PDF ไฟล์เดียว (พบ $n ไฟล์) — ลบฉบับเก่าออกก่อน"; exit 1; fi
           echo "f=$(ls enr/*.pdf)" >> "$GITHUB_OUTPUT"; echo "src=$(ls enr/*.pdf)" >> "$GITHUB_OUTPUT"
       - name: สรุปไฟล์
         id: pdf
+        if: steps.src.outputs.go == '1'
         run: |
           F="${{ steps.aip.outputs.f || steps.up.outputs.f }}"
           echo "f=$F" >> "$GITHUB_OUTPUT"
           echo "PDF ที่ใช้ ($(du -k "$F" | cut -f1) KB): ${{ steps.aip.outputs.src || steps.up.outputs.src }}" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: จัดพิกัด + ตัดแผ่นภาพ
+        if: steps.src.outputs.go == '1'
         run: /usr/bin/python3 build_enr.py --pdf "${{ steps.pdf.outputs.f }}" --out site --zmax "${{ inputs.zmax || '11' }}" --gdal2tiles "/usr/bin/python3 /usr/bin/gdal2tiles.py" 2>&1 | grep -v "^Syntax Error" | tee build.log
       - name: ตรวจผลและขนาด (GitHub Pages ไม่เกิน 1 GB)
+        if: steps.src.outputs.go == '1'
         run: |
           test -f site/meta.json || { echo "::error::สร้างไม่สำเร็จ ดูรายละเอียดใน log"; exit 1; }
           cp -r static/. site/
@@ -73,11 +99,19 @@ jobs:
           { echo "## ผลการสร้าง"; echo; echo '```'; grep -E "จุดอ้างอิง|คลาดเคลื่อน|AIRAC|เสร็จ" build.log; echo '```'; echo "ขนาดหน้าเว็บรวม: ${MB} MB"; } >> "$GITHUB_STEP_SUMMARY"
           if [ "$MB" -gt 950 ]; then echo "::error::ขนาด ${MB} MB เกินเพดาน ให้รันใหม่โดยลด zmax"; exit 1; fi
       - uses: actions/configure-pages@v5
+        if: steps.src.outputs.go == '1'
       - uses: actions/upload-pages-artifact@v3
+        if: steps.src.outputs.go == '1'
         with:
           path: site
+      - name: บันทึกรอบใหม่ลง airac.txt (เฉพาะการตรวจรายวันที่พบรอบใหม่)
+        if: steps.src.outputs.go == '1' && steps.src.outputs.new != ''
+        run: |
+          git config user.name "github-actions[bot]" && git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add airac.txt && { git diff --cached --quiet && echo "airac.txt ไม่เปลี่ยน" || { git commit -q -m "AIRAC ${{ steps.src.outputs.new }} (ตรวจอัตโนมัติ)" && git push -q; }; }
   deploy:
     needs: build
+    if: needs.build.outputs.go == '1'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
