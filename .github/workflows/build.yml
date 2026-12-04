@@ -43,7 +43,7 @@ jobs:
           S="${{ inputs.source }}"
           if [ -z "$S" ]; then
             # push: ถ้ามีการแก้ PDF ใน enr/ = ใช้ไฟล์ที่อัปโหลด ไม่เช่นนั้น = ดาวน์โหลดจาก eAIP
-            if git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -qE '^enr/.*\.pdf$'; then S=upload; else S=aip; fi
+            if git diff --diff-filter=AM --name-only HEAD~1 HEAD 2>/dev/null | grep -qE '^enr/.*\.pdf$'; then S=upload; else S=aip; fi
           fi
           echo "s=$S" >> "$GITHUB_OUTPUT"; echo "ที่มา: $S"
       - name: ดาวน์โหลดจาก eAIP Thailand (ENR 6)
